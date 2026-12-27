@@ -14,6 +14,7 @@ The package needs Python 3.9 or later, with PyNaCl. It takes the same options as
 | `hidden` | `lambda user: True` for a user never shown online |
 | `has_keys` | `lambda user: False` cuts a user off every key |
 | `generations` | a `GenerationStore`, for `remove()`, `rotate_room()` and `rotate_user()` |
+| `webhook_deliveries` | a `DeliveryStore`, where the webhook keeps the deliveries it took, so a copy of one is refused. A `FileDeliveries` by default, files under the temporary folder that every worker of one server shares: give one your servers share when several take the webhook ([deliveries](#deliveries)) |
 | `seal` | `False` sends everything plain |
 | `base` | where your routes are, `/api/realtime` by default, for `config()` |
 | `routes` | a route at an address of its own, in place of `{base}/{name}`: `{"calls": "/check-call"}`. Then include the Django URLs at the root, and the FastAPI router with no prefix |
@@ -43,7 +44,7 @@ They raise `ValueError` for what they cannot sign: a user id calls do not take, 
 
 | Method | |
 |---|---|
-| `room(pattern, rule=None, *, presence, count, history, emit, webhook, public, seal)` | rooms by pattern (`order:{id}`): `rule(user, params, room)` answers `False`, `True`, or `{"info": …, "emit": …, "readOnly": …}`. `history` is a number or `{"last", "seconds"}`, `emit` and `webhook` names or `"*"`. A public room may have no rule ([rooms](https://docs.wordplus.cloud/apps/rooms/)). `chat:{pair}` is a room of the two people its name holds, `chat:34:42`, and nobody else: it needs no rule, and a rule it has is asked only about those two, with `other` in `params`. A public room takes no `{pair}` |
+| `room(pattern, rule=None, *, presence, count, history, emit, webhook, occupancy, public, seal)` | rooms by pattern (`order:{id}`): `rule(user, params, room)` answers `False`, `True`, or `{"info": …, "emit": …, "readOnly": …}`. `history` is a number or `{"last", "seconds"}`, `emit` and `webhook` names or `"*"`. `occupancy` says when the webhook hears `room.occupied` and `room.vacated`: `True` at once, the default, `False` never, or a number of seconds, at most 60, that `room.vacated` waits for the room to fill again, neither said when it does, as for a page that reloads. A public room may have no rule ([rooms](https://docs.wordplus.cloud/apps/rooms/)). `chat:{pair}` is a room of the two people its name holds, `chat:34:42`, and nobody else: it needs no rule, and a rule it has is asked only about those two, with `other` in `params`. A public room takes no `{pair}` |
 | `kind(kind, lambda rest, user, label: bool, newest=None)` | keys of your own kind ([encryption](https://docs.wordplus.cloud/apps/encryption/#your-own-sealed-values)) |
 | `fallback(rule, options=None)` | the rooms no pattern owns, and what they are |
 | `on(type, handler)` | the events of a [webhook](https://docs.wordplus.cloud/apps/sending/#webhooks): the name of a browser event, `room.occupied`, `room.vacated`, `member.joined`, `member.left`, `user.online`, `user.offline`, `stream.live`, `stream.ended`, `call.ended`, `group.joined`, `group.left`, `stream.joined`, `stream.left`, `webhook.test`, or `"*"` |
@@ -58,7 +59,7 @@ They raise `ValueError` for what they cannot sign: a user id calls do not take, 
 |---|---|
 | `answer_request(method, content_type, action, body, user)` | → `(status, body)`: one route, `auth`, `calls` or `keys`, for the raw body of a request |
 | `address(name)`, `route_of(path)` | where a route is, and which route a path asks for (`None` for none) |
-| `webhook(raw, headers, path)` | → `(status, body)`: the webhook request checked, and its events handed to the handlers of `on()` |
+| `webhook(raw, headers, path)` | → `(status, body)`: the webhook request checked, and its events handed to the handlers of `on()`. `204` once every handler is done. `401` for a request WordPlus Cloud did not sign (`missing_signature`, `stale_signature`, `bad_signature`), or a copy of a delivery it took already (`replayed_signature`: each is taken once, and WordPlus Cloud signs each try anew). `500` when a handler raised (`handler_failed`) or the store of deliveries failed (`store_failed`), so it is sent again later |
 | `file(method, path, if_none_match=None)`, `file_named(method, version, name, if_none_match=None)` | → `(status, headers, body)` for a browser file, or `None` (`file()`) for any other request, for a framework of your own |
 | `file_at(name)` | where the routes serve a browser file, in the folder of this version: `realtime.js`, `realtime-worker.js`, `realtime-rooms.min.js` … |
 | `handle(action, body, user)` | → `(status, body)`, for a body already decoded |
@@ -88,11 +89,12 @@ The routes take JSON POSTs, and GETs for the browser files alone: another method
 | `aio` | all of this from async code, each request on a worker thread: `await realtime.aio.room("chat:7").members()`, `await realtime.aio.to("order:42").emit("updated", data)`, `await realtime.aio.online.count()` |
 | `to_user(users).emit(event, data)` | to every tab and device of one user or up to 1,000, sealed with the key of each. Chains with `to()` |
 | `to_everyone().except_tab(tab).emit(event, data)` | to every page and app connected now, signed in or not, never sealed or kept |
-| `batch([{"rooms", "users", "everyone", "event", "data", "except", "seal"}, …])` | several events, each sent as its own emit, one after another: any number. The kept ids, by room, for each |
+| `batch([{"rooms", "users", "everyone", "event", "data", "except", "seal"}, …])` | several events, in as few requests as WordPlus Cloud takes, 100 parts a request: any number. For each, the kept ids, by room. An event it would refuse, such as a name a room cannot have, raises before any is sent |
+| `histories({room: {"after", "limit"}, …})` | the history of many rooms in one request, 100 rooms a request: → `{room: {"events", "more"}}`, each as `room(name).history()` gives it. A realtime server from before it is asked room by room ([asking about a room](https://docs.wordplus.cloud/apps/sending/#asking-about-a-room)) |
 | `room(name)` | one room, by its name alone: `.emit(event, data, seal=True, except_tab=None)`, `.count()`, `.members()` → `{"count", "list"}` (the first 1,000 members of a presence room, their info opened), `.history(before=, after=, limit=, days=)`, `.forget(event_id=None)`, `.remove(user)`, `.remove_everyone()`, `.recheck(user)`, `.recheck_everyone()`. `in_room(room)` and `.kick(user)` are their old names, and still work |
 | `online` | a property: `.has(user)`, `.states(users)`, `.count()`, `.list(cursor, limit)`, as in `realtime.online.has(42)` |
 | `list_rooms(prefix=, cursor=, limit=)` | `{"count", "rooms": [{"name", "count", "connections"}], "next"?}`: the rooms someone is in now ([sending](https://docs.wordplus.cloud/apps/sending/#the-rooms-in-use)) |
-| `user(id)` | one user: `.emit(event, data, seal=True, except_tab=None)`, as `to_user(id)` sends it, `.get()`, `.disconnect()`, `.ask(event, data, timeout=, all=, seal=)`: their state, out of everything at once, and their pages asked, `timeout` 1,000 to 60,000 ms, 10,000 by default ([a user](https://docs.wordplus.cloud/apps/sending/#a-user)) |
+| `user(id)` | one user: `.emit(event, data, seal=True, except_tab=None)`, as `to_user(id)` sends it, `.get()`, `.disconnect()`, `.ask(event, data, timeout=, all=, seal=)`, `.refresh()`: their state, out of everything at once, their pages asked, `timeout` 1,000 to 60,000 ms, 10,000 by default, and their entry and hidden state told now, rather than when their identity is renewed, up to 6 hours later. `refresh()` raises `http_404` on a realtime server from before it ([a user](https://docs.wordplus.cloud/apps/sending/#a-user)) |
 | `await … .aask(…)` | `ask()` from async code, on a worker thread, as `aemit()`: in an async route, the wait for the pages never holds the event loop |
 | `usage()` | `{"connections": {"now", "limit"}, "credits"}` ([what your app uses](https://docs.wordplus.cloud/apps/sending/#what-your-app-uses)) |
 | `webhooks` | a property: `.deliveries()`, the last 100 tries. `.resend(batch_id)` → `{"delivered", "status", "error"?}`. `.test()` → the same: one `webhook.test` event sent now, which `on("webhook.test", …)` hears ([deliveries](https://docs.wordplus.cloud/apps/sending/#deliveries-a-resend-and-a-test)) |
@@ -115,6 +117,31 @@ class GenerationStore(Protocol):
 ```
 
 Keep them where all your servers see them, and for good: a database row, or a cache that does not evict.
+
+## Deliveries
+
+```python
+class DeliveryStore(Protocol):
+    def add(self, key: str, seconds: int) -> bool: ...
+```
+
+`add()` keeps the key for that long and answers `True`, or answers `False` when it holds it already, as Redis `SET NX EX` and Django `cache.add()` do. The webhook keeps each delivery it took under its signature for 10 minutes, twice the 5 minutes its time is taken within, and refuses a copy of it.
+
+`FileDeliveries(folder=None)` is the default: an empty file for each delivery, in `folder`, or in `wordplus-realtime-webhooks-<uid>` under `tempfile.gettempdir()`, with the id of the system user the app runs as (no `-<uid>` on Windows). Every Gunicorn or uWSGI worker of one server shares it. Where several servers take the webhook, give them a store they share, such as Redis:
+
+```python
+import redis
+
+store = redis.Redis.from_url(os.environ["REDIS_URL"])
+
+class RedisDeliveries:
+    def add(self, key, seconds):
+        return bool(store.set(key, 1, nx=True, ex=seconds))
+
+realtime = Realtime.from_environment(profile=profile, webhook_deliveries=RedisDeliveries())
+```
+
+In Django, the cache does it, in the settings: [several servers](django/deploying.md#several-servers).
 
 ## Helpers
 

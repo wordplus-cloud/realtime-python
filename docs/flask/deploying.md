@@ -50,7 +50,22 @@ Wrap the app in the Werkzeug `ProxyFix`, and set `SESSION_COOKIE_SECURE = True`,
 
 ## Several servers
 
-Every Gunicorn worker on every server answers the realtime route, and an emit is an HTTPS request to WordPlus Cloud, done in the view. For many emits, or ones you do not want a request to wait on, send them from a task queue (Celery, RQ). Only moving keys on keeps a little state, the key generations, in a store they share ([encryption](encryption.md#when-someone-loses-access)).
+Every Gunicorn worker on every server answers the realtime route, and an emit is an HTTPS request to WordPlus Cloud, done in the view. For many emits, or ones you do not want a request to wait on, send them from a task queue (Celery, RQ). Two things keep a little state. Moving keys on keeps the key generations, in a store they share ([encryption](encryption.md#when-someone-loses-access)). The webhook keeps the deliveries it took for 10 minutes, so a copy of one is refused: in files on the server by default, which every worker there shares. Where several servers take the webhook, keep them in a store they share, such as Redis:
+
+```python
+import redis
+
+store = redis.Redis.from_url(os.environ["REDIS_URL"])
+
+class RedisDeliveries:
+    def add(self, key, seconds):
+        # Kept for that long only when it is not there already: True, or None when it is.
+        return bool(store.set(key, 1, nx=True, ex=seconds))
+
+realtime = Realtime.from_environment(profile=profile, webhook_deliveries=RedisDeliveries())
+```
+
+A store that fails answers WordPlus Cloud `500` (`store_failed`), and the delivery is sent again later.
 
 ## Content Security Policy
 

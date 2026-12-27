@@ -1,13 +1,13 @@
 {
-  "version": "aa736ab1bab4",
+  "version": "734bf23ac35d",
   "files": {
-    "realtime.js": "0125caf4ad60fdc795a8183c9061c85e05719cfc6af1d408776d76128a092305",
-    "realtime-worker.js": "095b6e491ef13f5b60b599c9fe47a241d6f0a7c2a55dd6621935b4ccbbd8c104",
-    "realtime-rooms.min.js": "b57c077bb92301cd8ae6dd46451d6cbce71b592d7c17ac7312d78ef20b5703f1",
-    "realtime-rooms-e2ee.worker.js": "24dda308cb70075485f6c8f5aa91e8d7f6a255a6d4ee176c000e9135fc6937bb",
-    "realtime-ui.min.js": "e58e3adc2d83f867e7b59d351f4ee43ebd0edc5e453a7fdb7e3b05352edea066",
-    "realtime-ui-streams.min.js": "b61d39e239ce0279f32a1dc86666232dfec2dcfb2fe3589346fd67d224b1b837",
-    "realtime-ui-recording.min.js": "6d30f518952fe9dc5a67ff39eedf5dc8cdfcbe47b84b5d1cf21a501eafb8e116",
+    "realtime.js": "1eb8c42d87dc307f89038f6071f674e740702998eb817bdd7cdbc43a5d6c69ca",
+    "realtime-worker.js": "8365afbc0009f4337c6ff4827abc8cc0025515210d828dc7c8bc10eec9cecb68",
+    "realtime-rooms.min.js": "6d80cffcac117cb22f3e9cbe5754c1893a2da7d146d66cc568fb0b51b037d935",
+    "realtime-rooms-e2ee.worker.js": "1c3e46dff84185fc1c1c51d451c961ee6860d5f96e68f049861d122a8c192275",
+    "realtime-ui.min.js": "692f2a9a5a5e77b1c05ea996e6b6ee13fff1e4c35adc142c82668b6ff0f5fd1b",
+    "realtime-ui-streams.min.js": "cde255f27fdd2be52e7d6dde13da2702c2bf3dde75754b3e51b3f7e105148e55",
+    "realtime-ui-recording.min.js": "2ca48574dae53daff7990f411f64311910fd07f1605c93bce42f3c70ac7edf8d",
     "hls.light.min.js": "0251332c00a216a35d7d6919044d60da82b78beb3bd50ac6c662ae74a2f5474b"
   }
 }

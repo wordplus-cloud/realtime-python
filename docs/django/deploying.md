@@ -65,7 +65,21 @@ Set `SECURE_PROXY_SSL_HEADER` and `CSRF_TRUSTED_ORIGINS` as for any Django app b
 
 ## Several servers
 
-The routes and the rules are plain functions, so every Gunicorn worker on every server answers them. An emit is an HTTPS request to WordPlus Cloud, done in the view. For many emits, or ones you do not want a request to wait on, send them from Celery or a task queue. Only moving keys on keeps a little state, the key generations, in a store they share ([encryption](encryption.md#when-someone-loses-access)).
+The routes and the rules are plain functions, so every Gunicorn worker on every server answers them. An emit is an HTTPS request to WordPlus Cloud, done in the view. For many emits, or ones you do not want a request to wait on, send them from Celery or a task queue. Two things keep a little state. Moving keys on keeps the key generations, in a store they share ([encryption](encryption.md#when-someone-loses-access)). The webhook keeps the deliveries it took for 10 minutes, so a copy of one is refused: in files on the server by default, which every worker there shares. Where several servers take the webhook, keep them in a cache they share, such as Redis or the database cache, but not the local memory one, which each worker has to itself:
+
+```python
+# settings.py
+class CacheDeliveries:
+    """The deliveries the webhook took, in the default cache, which every server of the app shares."""
+
+    def add(self, key, seconds):
+        from django.core.cache import cache
+        return cache.add(key, 1, seconds)
+
+WORDPLUS_REALTIME = {"webhook_deliveries": CacheDeliveries()}
+```
+
+`cache.add()` keeps the key only when it is not there already, and says whether it did. A store that fails answers WordPlus Cloud `500` (`store_failed`), and the delivery is sent again later.
 
 ## Content Security Policy
 

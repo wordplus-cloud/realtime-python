@@ -77,6 +77,8 @@ realtime = Realtime.from_environment(
 )
 ```
 
+When the setting changes, `realtime.user(user_id).refresh()`: their open pages follow at once, rather than when their identity is renewed ([a user](sending.md#a-user)).
+
 ## Ready-made: who is online
 
 Optional, as every ready-made part: the presence room above is all a list needs, drawn your way ([your own interface](https://docs.wordplus.cloud/apps/interface/#who-is-in-a-room)). This is the ready-made one.

@@ -25,14 +25,17 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import os
+import random
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, Union
 
 from .keys import MAX_LABELS, RESERVED, GenerationStore, Keys, UserId, base64url, day_of, dumps, unbase64url, valid_label
 from .patterns import Patterns, has_pair, other_of, valid_room
@@ -51,7 +54,7 @@ def files_manifest() -> Dict[str, Any]:
             _manifest = json.load(f)
     return _manifest
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Held for now: RECORDING_AVAILABLE is False until WordPlus Cloud serves the recordings routes for apps. While it is False a
 # group call's answer never says `record: True`, so no call screen offers Start Recording. Set it to True to turn it back on.
@@ -107,6 +110,10 @@ MAX_HISTORY_DAYS = 5 / (24 * 60)
 # Events in one batch request, and a webhook's signature's window.
 BATCH = 100
 WEBHOOK_WINDOW = 300
+# What a delivery the webhook took is kept under, with its signature after it.
+DELIVERY_PREFIX = "wordplus-realtime:webhook:"
+# The most seconds a room's vacated waits for it to fill again (``occupancy``).
+MAX_VACATED_WAIT = 60
 
 Http = Callable[[str, str, Dict[str, str], Optional[bytes]], Tuple[int, bytes]]
 
@@ -260,11 +267,23 @@ def _normalized(options: Dict[str, Any]) -> Dict[str, Any]:
         "history": history,
         "emit": _names(options.get("emit")),
         "webhook": _names(options.get("webhook")),
+        "occupancy": _occupancy(options.get("occupancy")),
     }
 
 
+def _occupancy(given: Any) -> Optional[int]:
+    """When the webhook hears ``room.occupied`` and ``room.vacated``, as a token carries it: None at once (None or True),
+    0 never (False), or the seconds, 0 to 60, the vacated waits for the room to fill again, neither said when it does (a
+    page that reloads or moves to the app's next page). A bool is an int in Python, so it is told apart first."""
+    if isinstance(given, bool):
+        return None if given else 0
+    if isinstance(given, int) or (isinstance(given, float) and math.isfinite(given)):
+        return max(0, min(MAX_VACATED_WAIT, int(given)))
+    return None
+
+
 def _short(options: Dict[str, Any], read_only: bool) -> Dict[str, Any]:
-    """A room's options as a token carries them: ``p``, ``c``, ``h``, ``e``, ``w``, ``ro``, only those set."""
+    """A room's options as a token carries them: ``p``, ``c``, ``h``, ``e``, ``w``, ``o``, ``ro``, only those set."""
     out: Dict[str, Any] = {}
     if options["presence"]:
         out["p"] = 1
@@ -276,6 +295,8 @@ def _short(options: Dict[str, Any], read_only: bool) -> Dict[str, Any]:
         out["e"] = options["emit"]
     if options["webhook"] == "*" or options["webhook"]:
         out["w"] = options["webhook"]
+    if options.get("occupancy") is not None:
+        out["o"] = options["occupancy"]
     if read_only:
         out["ro"] = 1
     return out
@@ -405,15 +426,7 @@ class RoomQueries:
         event's id."""
         ask = {name: value for name, value in (("before", before), ("after", after), ("limit", limit), ("days", days)) if value is not None}
         answer = self._realtime.request("GET", self._path + "/history" + ("?" + urllib.parse.urlencode(ask) if ask else ""))
-        events = []
-        for e in answer.get("events") or []:
-            if not isinstance(e, dict):
-                continue
-            event = {"id": str(e.get("id", "")), "at": int(e.get("at") or 0), "event": str(e.get("event", "")), "data": self._realtime.opened(e.get("data"))}
-            if e.get("from") is not None:
-                event["from"] = str(e["from"])
-            events.append(event)
-        return {"events": events, "more": bool(answer.get("more"))}
+        return {"events": self._realtime.kept_events(answer.get("events")), "more": bool(answer.get("more"))}
 
     def forget(self, event_id: Optional[str] = None) -> int:
         """Erases the room's history: one event by its id, or all of it. How many were erased."""
@@ -496,10 +509,21 @@ def _outcome(answer: Dict[str, Any]) -> Dict[str, Any]:
 class UserQueries:
     """A user as the realtime server knows them."""
 
-    def __init__(self, realtime: "Realtime", user: str) -> None:
+    def __init__(self, realtime: "Realtime", user: str, given: Optional[UserId] = None) -> None:
         self._realtime = realtime
         self.id = user
+        # The id as the app gave it, an int or a str, as its profile and hidden callbacks are asked with it.
+        self._given: UserId = user if given is None else given
         self._path = "/wordplus/realtime/users/" + urllib.parse.quote(user, safe="")
+
+    def refresh(self) -> None:
+        """Tells the realtime server now what the user's next identity would carry: their entry in the directory
+        (``profile``), none for a user without one or cut off from the keys, which it forgets, and whether they hide
+        (``hidden``). Their open pages follow at once, rather than when their identity is renewed, up to 6 hours later.
+        Call it when their name or picture changes, or when they turn "hide my status" on or off: a user who hides is
+        offline at once everywhere. One request, sent to no page. Raises RealtimeError ``http_404`` on a realtime server
+        from before it."""
+        self._realtime.request("POST", self._path + "/profile", self._realtime.profile_state(self._given))
 
     def get(self) -> Dict[str, Any]:
         """Online, or offline since ``at``, and how many connections vouched for them are open."""
@@ -823,6 +847,79 @@ class StreamQueries:
         return dict(self._realtime.request("POST", self._path + "/end").get("stream") or {})
 
 
+class DeliveryStore(Protocol):
+    """Where the webhook keeps the deliveries it took, so a copy of one is refused: ``add(key, seconds)`` keeps the key
+    for that long and answers True, or answers False when the key is kept already, as Redis's SET NX EX and Django's
+    ``cache.add()`` do."""
+
+    def add(self, key: str, seconds: int) -> bool: ...
+
+
+class FileDeliveries:
+    """The deliveries a webhook took, kept as one empty file each in a folder: the default store, as the workers of
+    Gunicorn and uWSGI share no memory but do share a disk. By default the folder is one under the system's temporary
+    folder (``tempfile.gettempdir()``), found as it is used. Give a store your servers share (Redis, a cache) where
+    several servers take the webhook."""
+
+    # About one add in this many also deletes the files past their time.
+    SWEEP_EVERY = 50
+
+    def __init__(self, folder: Optional[str] = None) -> None:
+        self._folder = folder
+
+    @property
+    def folder(self) -> str:
+        """Where the files are: the folder given, else ``wordplus-realtime-webhooks`` under the temporary folder, with the
+        id of the system's user after it where there is one, so two apps that run as two users never share it."""
+        if self._folder is not None:
+            return self._folder
+        owner = "-" + str(os.getuid()) if hasattr(os, "getuid") else ""
+        return os.path.join(tempfile.gettempdir(), "wordplus-realtime-webhooks" + owner)
+
+    def add(self, key: str, seconds: int) -> bool:
+        """Keeps the key for ``seconds`` and answers True, or answers False when it is kept already. A file older than
+        ``seconds`` counts as gone, and is taken again."""
+        folder = self.folder
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        now = time.time()
+        if random.randrange(self.SWEEP_EVERY) == 0:
+            self._sweep(folder, now, seconds)
+        path = os.path.join(folder, hashlib.sha1(key.encode("utf-8")).hexdigest())
+        if self._create(path):
+            return True
+        try:
+            if now - os.path.getmtime(path) < seconds:
+                return False
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return self._create(path)
+
+    @staticmethod
+    def _create(path: str) -> bool:
+        """The file made now, and True, or False when it is there already: one step, so two workers never both make it."""
+        try:
+            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return False
+        os.close(handle)
+        return True
+
+    @staticmethod
+    def _sweep(folder: str, now: float, seconds: int) -> None:
+        """Deletes the files older than ``seconds``, those another worker deletes first left alone."""
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if now - entry.stat().st_mtime >= seconds:
+                    os.remove(entry.path)
+            except OSError:
+                pass
+
+
 class AsyncRealtime:
     """``realtime.aio``: the same names, awaited. What names a room, a user, a call or a stream only names it, as
     ``realtime.aio.room("chat:7")``, and what goes to the realtime server runs on a worker thread as you await it."""
@@ -859,6 +956,7 @@ class Realtime:
         has_keys: Optional[Callable[[UserId], bool]] = None,
         hidden: Optional[Callable[[UserId], bool]] = None,
         generations: Optional[GenerationStore] = None,
+        webhook_deliveries: Optional[DeliveryStore] = None,
         seal: bool = True,
         base: str = "/api/realtime",
         routes: Optional[Dict[str, str]] = None,
@@ -888,6 +986,9 @@ class Realtime:
         self._profile = profile
         self._has_keys = has_keys
         self._hidden = hidden
+        # Where the webhook keeps the deliveries it took, so a copy of one is refused: files every worker of this server
+        # shares by default.
+        self._deliveries: DeliveryStore = webhook_deliveries if webhook_deliveries is not None else FileDeliveries()
         self._seal = seal
         self._base = base.rstrip("/")
         self._routes = {name: address for name, address in (routes or {}).items() if name in ROUTES and address}
@@ -957,6 +1058,7 @@ class Realtime:
         history: Union[None, int, Dict[str, int]] = None,
         emit: Union[None, str, List[str]] = None,
         webhook: Union[None, str, List[str]] = None,
+        occupancy: Union[None, bool, int, float] = None,
         public: bool = False,
         seal: Optional[bool] = None,
     ) -> Union["Realtime", RoomQueries]:
@@ -967,12 +1069,16 @@ class Realtime:
         in, unsealed, and ``seal`` says otherwise. A public room may have no rule. The rule with the most characters of
         its own decides.
 
+        ``occupancy`` says when the webhook hears ``room.occupied`` and ``room.vacated``: at once (True, the default),
+        never (False), or a number of seconds up to 60 the vacated waits for the room to fill again, neither said for a
+        page that comes back within them, as a reload or the app's next page does.
+
         ``chat:{pair}`` is a room of the two people its name holds, ``chat:34:42``, and nobody else: it needs no rule, and
         a rule it has is asked only about those two, with ``other`` the other one among its params.
 
         With only a name, ``room("chat:7")``, it is that one room as the realtime server holds it: its members, count and
         history, sending to it, and taking someone out of it."""
-        given = presence or count or public or history is not None or emit is not None or webhook is not None or seal is not None
+        given = presence or count or public or history is not None or emit is not None or webhook is not None or occupancy is not None or seal is not None
         if rule is None and not given and "{" not in pattern:
             return RoomQueries(self, pattern)
 
@@ -983,7 +1089,7 @@ class Realtime:
             raise ValueError("wordplus-realtime: a public room has no members to list; take `presence` off %r" % (pattern,))
         if pair and public:
             raise ValueError("wordplus-realtime: a public room is for anyone, not two people; take `{pair}` off %r" % (pattern,))
-        options = _normalized({"presence": presence, "count": count, "history": history, "emit": emit, "webhook": webhook, "public": public, "seal": seal})
+        options = _normalized({"presence": presence, "count": count, "history": history, "emit": emit, "webhook": webhook, "occupancy": occupancy, "public": public, "seal": seal})
         own = None if rule is None else _flexible(rule)
         self._rules.add(pattern, {"options": options, "rule": _pair_room_rule(own) if pair else own})
         self._public_grant = None
@@ -1100,8 +1206,9 @@ class Realtime:
         return out
 
     def user(self, user_id: UserId) -> UserQueries:
-        """A user as the realtime server knows them: their state, taking them out of everything at once, asking their pages."""
-        return UserQueries(self, str(user_id))
+        """A user as the realtime server knows them: their state, taking them out of everything at once, asking their
+        pages, telling it what changed."""
+        return UserQueries(self, str(user_id), user_id)
 
     def usage(self) -> Dict[str, Any]:
         """What the app uses now: its connections (those of an app against its plan), and the credits of its account as WordPlus Cloud
@@ -1136,9 +1243,65 @@ class Realtime:
         return StreamQueries(self, name)
 
     def batch(self, events: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        """Several events at once, each as an emit takes them (``rooms``, ``users``, ``event``, ``data``, ``except``,
-        ``seal``). The kept events' ids, by room, for each."""
-        return [self.emit_event(event) for event in events]
+        """Several events at once, each as an emit takes them (``rooms``, ``users``, ``everyone``, ``event``, ``data``,
+        ``except``, ``seal``), in as few requests as the realtime server takes (100 parts a request), not one an event:
+        an action that tells several rooms costs one request. For each event, the ids of what was kept, by room. An event
+        it would refuse raises RealtimeError before anything is sent."""
+        parts: List[Dict[str, Any]] = []
+        whose: List[int] = []
+        for i, event in enumerate(events):
+            for part in self._parts_of(event):
+                parts.append(part)
+                whose.append(i)
+
+        out: List[Dict[str, str]] = [{} for _ in events]
+        if len(parts) == 1:
+            ids = self._signed("POST", "/wordplus/realtime/emit", parts[0]).get("ids")
+            out[whose[0]].update(ids if isinstance(ids, dict) else {})
+            return out
+        for i in range(0, len(parts), BATCH):
+            answer = self._signed("POST", "/wordplus/realtime/emit/batch", {"events": parts[i : i + BATCH]})
+            kept = answer.get("ids") if isinstance(answer.get("ids"), list) else []
+            # Each part's ids go to the event it came from, in the order the parts were sent.
+            for k in range(min(BATCH, len(parts) - i)):
+                ids = kept[k] if k < len(kept) else None
+                out[whose[i + k]].update(ids if isinstance(ids, dict) else {})
+        return out
+
+    def histories(self, asks: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """The history of many rooms at once, each after its own event id (``{room: {"after": …, "limit": …}}``): what
+        ``room(name).history()`` gives for each, ``{"events", "more"}``, by room, in as few requests as the realtime
+        server takes (100 rooms a request), as a server that reads its rooms every minute does. A realtime server from
+        before it is asked room by room. Any other refusal raises RealtimeError."""
+        out: Dict[str, Dict[str, Any]] = {}
+        rooms = list(asks)
+        for i in range(0, len(rooms), BATCH):
+            chunk = rooms[i : i + BATCH]
+            body: List[Dict[str, Any]] = []
+            for room in chunk:
+                ask = asks.get(room) or {}
+                one: Dict[str, Any] = {"room": room}
+                if ask.get("after"):
+                    one["after"] = str(ask["after"])
+                if ask.get("limit") is not None:
+                    one["limit"] = int(ask["limit"])
+                body.append(one)
+
+            try:
+                answer = self._signed("POST", "/wordplus/realtime/history/batch", {"rooms": body})
+            except RealtimeError as e:
+                if e.code not in ("http_404", "not_found"):
+                    raise
+                for room in chunk:
+                    ask = asks.get(room) or {}
+                    out[room] = RoomQueries(self, room).history(after=ask.get("after") or None, limit=ask.get("limit"))
+                continue
+
+            answered = answer.get("rooms") if isinstance(answer.get("rooms"), list) else []
+            for k, room in enumerate(chunk):
+                one = answered[k] if k < len(answered) and isinstance(answered[k], dict) else {}
+                out[room] = {"events": self.kept_events(one.get("events")), "more": bool(one.get("more"))}
+        return out
 
     # The routes.
 
@@ -1622,18 +1785,39 @@ class Realtime:
         """Who a user is for the realtime server, and their entry in the app's directory, signed as a room token is: their
         online status, what the app's server sends them, and the directory. None for nobody, a user without a profile,
         or one cut off from the keys."""
+        profile = self._directory_entry(user)
+        if profile is None:
+            return None
+        now = self._now()
+        exp = now + _clamp(self._token_ttl, 60, MAX_TTL)
+        claims = {"iss": self.site, "aud": IDENTITY_AUDIENCE, "iat": now, "exp": exp, "sub": str(user), "pd": profile["pd"], "pdh": profile["pdh"]}
+        if self._hides(user):
+            claims["hid"] = True
+        return {"token": _jwt(claims, self._token_key()), "exp": exp}
+
+    def profile_state(self, user: Optional[UserId]) -> Dict[str, Any]:
+        """What a user's next identity would carry, as the realtime server takes it to refresh them (``user(id).refresh()``):
+        their entry in the directory, ``profile`` with its hash ``pdh``, or ``profile`` None for a user without one or cut
+        off from the keys, which it forgets, and whether they hide (``hidden``)."""
+        hidden = self._hides(user)
+        profile = self._directory_entry(user)
+        if profile is None:
+            return {"profile": None, "hidden": hidden}
+        return {"profile": profile["pd"], "pdh": profile["pdh"], "hidden": hidden}
+
+    def _directory_entry(self, user: Optional[UserId]) -> Optional[Dict[str, Any]]:
+        """A user's entry in the directory as their identity carries it, ``{"pd", "pdh"}``: None for nobody, a user
+        without a profile, or one cut off from the keys."""
         if not _known(user) or not self._user_has_keys(user):
             return None
         plain = self._profile_of(user)  # type: ignore[arg-type]
         if plain is None:
             return None
-        profile = self.keys.profile(user, plain, self._seal)  # type: ignore[arg-type]
-        now = self._now()
-        exp = now + _clamp(self._token_ttl, 60, MAX_TTL)
-        claims = {"iss": self.site, "aud": IDENTITY_AUDIENCE, "iat": now, "exp": exp, "sub": str(user), "pd": profile["pd"], "pdh": profile["pdh"]}
-        if self._hidden is not None and self._hidden(user) is True:
-            claims["hid"] = True
-        return {"token": _jwt(claims, self._token_key()), "exp": exp}
+        return self.keys.profile(user, plain, self._seal)  # type: ignore[arg-type]
+
+    def _hides(self, user: Optional[UserId]) -> bool:
+        """Whether the app's ``hidden`` keeps the user out of who is online."""
+        return self._hidden is not None and self._hidden(user) is True  # type: ignore[arg-type]
 
     def rotate_room(self, room: str) -> None:
         """Moves a room's key on, when someone lost access to it; needs ``generations``."""
@@ -1779,8 +1963,8 @@ class Realtime:
     def webhook(self, raw: Union[bytes, str], headers: Any, path: str) -> Tuple[int, Any]:
         """A webhook from the realtime server, as its request came (``raw`` the body as sent, ``path`` with its query):
         checked, its events opened and handed to the handlers on() set. (204, None) once every handler is done, 401 for a
-        request the realtime server didn't sign, 500 when a handler raised (the realtime server sends the batch again
-        later)."""
+        request the realtime server didn't sign or a copy of a delivery taken already (``replayed_signature``), 500 when
+        a handler raised or the store of deliveries failed (the realtime server sends the batch again later)."""
         body = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
         timestamp = _header(headers, "X-WordPlus-Timestamp")
         signature = _header(headers, "X-WordPlus-Signature")
@@ -1792,6 +1976,18 @@ class Realtime:
         expected = hmac.new(key, (timestamp + "\nPOST\n" + path + "\n" + hashlib.sha256(body).hexdigest()).encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, signature):
             return 401, {"code": "bad_signature"}
+
+        # A delivery is taken once: a copy of it within its window is refused, as anyone who caught one could send its
+        # events to the handlers again. It carries no id of its own, so it is known by its signature, which covers its
+        # time, path and body, kept for twice the window. The realtime server signs each try anew, so a delivery tried
+        # again is taken.
+        try:
+            taken = self._deliveries.add(DELIVERY_PREFIX + expected, 2 * WEBHOOK_WINDOW)
+        except Exception:
+            log.exception("wordplus-realtime: the webhook could not keep its delivery")
+            return 500, {"code": "store_failed"}
+        if not taken:
+            return 401, {"code": "replayed_signature"}
 
         try:
             decoded = json.loads(body.decode("utf-8"))
@@ -1829,8 +2025,14 @@ class Realtime:
     # Used by Emitter, RoomQueries and OnlineQueries.
 
     def emit_event(self, event: Dict[str, Any]) -> Dict[str, str]:
-        """What an emit sends: each sealed room's own copy, the others together, each user's own copy; the kept events'
-        ids by room. Raises RealtimeError with the server's reason."""
+        """Sends one event, as batch() does: the ids of what was kept, by room. Raises RealtimeError with the server's
+        reason."""
+        return self.batch([event])[0]
+
+    def _parts_of(self, event: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """What an emit sends, as the realtime server takes it (``/emit`` one, ``/emit/batch`` several): each sealed
+        room's own copy, the others together, each user's own copy sealed with their key. Raises RealtimeError for an
+        event it would refuse."""
         name = event.get("event")
         if not isinstance(name, str) or not name:
             raise RealtimeError("bad_request")
@@ -1850,8 +2052,7 @@ class Realtime:
         if event.get("everyone"):
             if rooms or users:
                 raise RealtimeError("bad_request")
-            self._signed("POST", "/wordplus/realtime/emit", {"everyone": True, "event": name, "data": data, **extra})
-            return {}
+            return [{"everyone": True, "event": name, "data": data, **extra}]
 
         sealing = event.get("seal", True) is not False and self._seal
         out: List[Dict[str, Any]] = []
@@ -1882,19 +2083,24 @@ class Realtime:
                 plain_users.append(user)
         if plain_users:
             out.append({"users": plain_users, "event": name, "data": data, **extra})
-
-        if len(out) == 1:
-            return dict(self._signed("POST", "/wordplus/realtime/emit", out[0]).get("ids") or {})
-        ids: Dict[str, str] = {}
-        for i in range(0, len(out), BATCH):
-            for kept in self._signed("POST", "/wordplus/realtime/emit/batch", {"events": out[i : i + BATCH]}).get("ids") or []:
-                for room, kept_id in (kept or {}).items():
-                    ids.setdefault(room, kept_id)
-        return ids
+        return out
 
     def request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """A request to the realtime server, signed as the app."""
         return self._signed(method, path, body)
+
+    def kept_events(self, events: Any) -> List[Dict[str, Any]]:
+        """A room's kept events as the realtime server lists them, opened, as ``history()`` and ``histories()`` give
+        them: ``{"id", "at", "event", "data", "from"?}``."""
+        out: List[Dict[str, Any]] = []
+        for e in events if isinstance(events, list) else []:
+            if not isinstance(e, dict):
+                continue
+            event = {"id": str(e.get("id", "")), "at": int(e.get("at") or 0), "event": str(e.get("event", "")), "data": self.opened(e.get("data"))}
+            if e.get("from") is not None:
+                event["from"] = str(e["from"])
+            out.append(event)
+        return out
 
     def sealed_for(self, user: str, data: Any, seal: bool = True) -> Any:
         """Data for the pages of a user: sealed with their key when the app seals and has keys, its binary parts carried in it."""

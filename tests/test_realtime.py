@@ -8,12 +8,15 @@ import hmac
 import json
 import os
 import pathlib
+import random
 import re
+import tempfile
+import time
 import warnings
 
 import pytest
 
-from wordplus_realtime import Keys, Patterns, Realtime, RealtimeError, day_of, valid_label, valid_pattern, valid_room
+from wordplus_realtime import FileDeliveries, Keys, Patterns, Realtime, RealtimeError, day_of, valid_label, valid_pattern, valid_room
 from wordplus_realtime.keys import base64url
 from wordplus_realtime.realtime import FILES_DIR, MAX_HISTORY_DAYS
 
@@ -167,6 +170,31 @@ def test_a_rooms_history_takes_any_number_rounded_down_as_node_does():
 
     c = claims(realtime.authorize(["a:1", "b:1"], 42)["token"], "wordplus-realtime channels v1")
     assert [c["r"]["a:1"]["h"][0], c["r"]["b:1"]["h"][0]] == [20, 20]
+
+
+def test_a_room_token_says_when_the_webhook_hears_room_occupied_and_room_vacated_at_once_never_or_after_up_to_60_seconds():
+    realtime = app()
+    realtime.room("a:{id}", lambda user: True, webhook="*")
+    realtime.room("b:{id}", lambda user: True, occupancy=True)
+    realtime.room("c:{id}", lambda user: True, occupancy=False)
+    realtime.room("d:{id}", lambda user: True, occupancy=20)
+    realtime.room("e:{id}", lambda user: True, occupancy=600)
+    realtime.room("f:{id}", lambda user: True, occupancy=0)
+    # A bool is an int in Python: 1 is a second, never True's "at once". A part of a second is rounded down.
+    realtime.room("g:{id}", lambda user: True, occupancy=1)
+    realtime.room("h:{id}", lambda user: True, occupancy=2.9)
+    realtime.room("i:{id}", lambda user: True, occupancy=float("nan"))
+    realtime.room("j:{id}", public=True, occupancy=-5)
+    # A rule that narrows the room for one user keeps it.
+    realtime.room("k:{id}", lambda user: {"emit": ["typing"], "readOnly": True}, emit="*", occupancy=20)
+
+    r = claims(realtime.authorize([n + ":1" for n in "abcdefghijk"], 42)["token"], "wordplus-realtime channels v1")["r"]
+    assert "o" not in r["a:1"] and "o" not in r["b:1"] and "o" not in r["i:1"]
+    assert [r[n + ":1"]["o"] for n in "cdefghjk"] == [0, 20, 60, 0, 1, 2, 0, 20]
+    assert r["k:1"]["e"] == ["typing"] and r["k:1"]["ro"] == 1
+    # The option alone declares a room: it needs a rule then, as any other option does.
+    with pytest.raises(ValueError):
+        realtime.room("lobby", occupancy=10)
 
 
 def test_a_rooms_history_keeps_a_part_of_a_day_and_the_cloud_limit_when_days_is_missing_or_not_above_0():
@@ -1083,12 +1111,46 @@ def test_an_emit_to_users_seals_each_with_their_own_key_and_binary_goes_as_b():
     assert (sent[1]["path"], sent[1]["body"]) == ("/wordplus/realtime/emit", {"users": ["7"], "event": "plain", "data": 1})
 
 
-def test_a_batch_sends_each_event_and_a_refusal_is_raised_with_the_servers_reason():
+def test_a_batch_goes_in_as_few_requests_as_the_server_takes_each_event_given_its_own_ids_and_a_refusal_is_raised():
     sent = []
-    realtime = app(sent)
+
+    def http(method, url, headers, body):
+        path = url[len(API) :]
+        events = json.loads(body).get("events") or []
+        sent.append({"path": path, "events": events})
+        # The batch answers the ids of each part in the order sent, and a plain emit its own.
+        ids = [{e["rooms"][0]: e["rooms"][0] + "-id"} if "rooms" in e else {} for e in events] if path.endswith("/batch") else {"r0": "one"}
+        return 200, json.dumps({"ok": True, "ids": ids}).encode()
+
+    realtime = app(http=http)
     realtime.room("r{n}", public=True)
-    realtime.batch([{"rooms": "r" + str(i), "event": "e"} for i in range(3)])
-    assert [s["path"] for s in sent] == ["/wordplus/realtime/emit"] * 3
+
+    # Three events, three rooms: one request, not one an event.
+    assert realtime.batch([{"rooms": "r" + str(i), "event": "e"} for i in range(3)]) == [{"r0": "r0-id"}, {"r1": "r1-id"}, {"r2": "r2-id"}]
+    assert [s["path"] for s in sent] == ["/wordplus/realtime/emit/batch"]
+    assert len(sent[0]["events"]) == 3
+
+    # 150 parts: two requests, and the ids of each event from where its parts went.
+    sent.clear()
+    answered = realtime.batch([{"rooms": "r" + str(i), "event": "e"} for i in range(150)])
+    assert [len(s["events"]) for s in sent] == [100, 50]
+    assert answered[149] == {"r149": "r149-id"}
+
+    # One part in all is a plain emit, whichever event holds it, and an event with nowhere to go sends nothing.
+    sent.clear()
+    assert realtime.batch([{"event": "e"}, {"rooms": "r0", "event": "e"}]) == [{}, {"r0": "one"}]
+    assert [s["path"] for s in sent] == ["/wordplus/realtime/emit"]
+
+    # An event the server would refuse raises before anything is sent.
+    sent.clear()
+    for events, code in (
+        ([{"rooms": "r1", "event": "e"}, {"rooms": "bad room", "event": "e"}], "bad_room"),
+        ([{"rooms": "r1", "event": "e"}, {"event": ""}], "bad_request"),
+    ):
+        with pytest.raises(RealtimeError) as refused:
+            realtime.batch(events)
+        assert refused.value.code == code
+    assert sent == []
 
     refusing = app(http=lambda *a: (413, b'{"ok":false,"error":"too_large"}'))
     with pytest.raises(RealtimeError) as refused:
@@ -1384,6 +1446,86 @@ def test_reaching_rooms_users_usage_the_webhook_group_calls_and_live_streams():
     assert sent[20]["body"] == {"user": "7", "seconds": 600}
 
 
+def test_reading_the_history_of_many_rooms_in_one_request_opened_and_room_by_room_from_a_realtime_server_without_it():
+    sealed = keys.seal_json({"url": "https://docs.example/a/"}, "ch:pages:1:1")
+    sent = []
+    realtime = app(sent, lambda path: {"ok": True, "rooms": [
+        {"room": "pages:1", "events": [{"id": "7-0", "at": 7, "event": "page", "data": sealed, "from": "34"}], "more": False},
+        {"room": "pages:2", "events": [], "more": True},
+    ]})
+    realtime.room("pages:{id}", lambda user: True, history=10)
+
+    read = realtime.histories({"pages:1": {"after": "6-0"}, "pages:2": {}})
+    assert [(s["method"], s["path"]) for s in sent] == [("POST", "/wordplus/realtime/history/batch")]
+    assert sent[0]["body"] == {"rooms": [{"room": "pages:1", "after": "6-0"}, {"room": "pages:2"}]}
+    assert read == {
+        "pages:1": {"events": [{"id": "7-0", "at": 7, "event": "page", "data": {"url": "https://docs.example/a/"}, "from": "34"}], "more": False},
+        "pages:2": {"events": [], "more": True},
+    }
+
+    # 150 rooms: two requests of 100 and 50.
+    sent.clear()
+    realtime.histories({"pages:" + str(i): {"limit": 5} for i in range(150)})
+    assert [len(s["body"]["rooms"]) for s in sent] == [100, 50]
+    assert sent[0]["body"]["rooms"][0] == {"room": "pages:0", "limit": 5}
+
+    # A realtime server without the route, by its 404 or its not_found: each room asked as before.
+    for refusal in ((404, b"Not Found"), (404, b'{"ok":false,"error":"not_found"}')):
+        asked = []
+
+        def older(method, url, headers, body, refusal=refusal):
+            path = url[len(API) :]
+            asked.append(path)
+            return refusal if path.endswith("/history/batch") else (200, b'{"ok":true,"events":[],"more":false}')
+
+        assert app(http=older).histories({"pages:1": {"after": "7-0"}}) == {"pages:1": {"events": [], "more": False}}
+        assert asked == ["/wordplus/realtime/history/batch", "/wordplus/realtime/rooms/pages%3A1/history?after=7-0"]
+
+    # Any other refusal is raised.
+    refusing = app(http=lambda *a: (400, b'{"ok":false,"error":"bad_room"}'))
+    with pytest.raises(RealtimeError) as refused:
+        refusing.histories({"pages:1": {}})
+    assert refused.value.code == "bad_room"
+
+
+def test_refresh_tells_the_realtime_server_a_users_entry_and_hidden_state_now_with_the_id_as_the_app_gave_it():
+    hidden = set()
+    sent = []
+    realtime = app(
+        sent,
+        lambda path: {"ok": True, "profile": "set", "sockets": 1},
+        # The id as the app gives it: 42 an int, which "42" would not match.
+        profile=lambda user: {"name": "Ann"} if user == 42 else None,
+        hidden=lambda user: user in hidden,
+    )
+
+    realtime.user(42).refresh()
+    assert (sent[0]["method"], sent[0]["path"]) == ("POST", "/wordplus/realtime/users/42/profile")
+    assert sent[0]["body"]["hidden"] is False
+    assert sent[0]["body"]["profile"]["user_id"] == 42
+    assert keys.open(sent[0]["body"]["profile"]["name"]) == "Ann"
+    # What the identity's token carries for them: the same fields, and the same hash of the entry.
+    identity = claims(realtime.identity(42)["token"], "wordplus-realtime channels v1")
+    assert sent[0]["body"]["pdh"] == identity["pdh"]
+    assert sorted(sent[0]["body"]["profile"]) == sorted(identity["pd"])
+
+    hidden.add(42)
+    realtime.user(42).refresh()
+    assert sent[1]["body"]["hidden"] is True
+
+    # A user without a profile, or cut off from the keys: none, which the realtime server forgets.
+    realtime.user("7").refresh()
+    assert (sent[2]["path"], sent[2]["body"]) == ("/wordplus/realtime/users/7/profile", {"profile": None, "hidden": False})
+    cut_off = []
+    app(cut_off, lambda path: {"ok": True}, has_keys=lambda user: False).user(42).refresh()
+    assert cut_off[0]["body"] == {"profile": None, "hidden": False}
+
+    old = app(http=lambda *a: (404, b"Not Found"))
+    with pytest.raises(RealtimeError) as refused:
+        old.user(42).refresh()
+    assert refused.value.code == "http_404"
+
+
 def hook_headers(body, timestamp=None):
     """A webhook's headers, signed as the realtime server signs them."""
     timestamp = timestamp or V["webhook"]["timestamp"]
@@ -1464,8 +1606,98 @@ def test_a_webhook_the_server_didnt_sign_a_stale_one_and_a_failing_handler_are_r
     def failing(event):
         raise RuntimeError("down")
 
+    # Signed at another time, as a delivery taken already is refused.
     realtime.on("room.occupied", failing)
-    assert send(good)[0] == 500
+    assert send(hook_headers(V["webhook"]["body"], str(now[0] - 1)))[0] == 500
+
+
+def test_a_webhook_takes_a_delivery_once_refusing_a_copy_within_its_window_and_takes_the_same_events_signed_anew():
+    now = [int(V["webhook"]["timestamp"])]
+    realtime = app(now=lambda: now[0])
+    got = []
+    realtime.on("user.online", lambda e: got.append(e["id"]))
+    body = json.dumps({"events": [{"id": "w1", "type": "user.online", "user": "2", "at": 9}]})
+    path = V["webhook"]["path"]
+
+    assert realtime.webhook(body, hook_headers(body), path) == (204, None)
+    assert realtime.webhook(body, hook_headers(body), path) == (401, {"code": "replayed_signature"})
+    assert got == ["w1"]
+
+    # Tried again by the server: the same events, signed at another time.
+    later = str(now[0] - 1)
+    assert realtime.webhook(body, hook_headers(body, later), path) == (204, None)
+    assert got == ["w1", "w1"]
+
+    # A request that isn't signed keeps nothing: only a signature that held is kept.
+    other = str(now[0] - 2)
+    assert realtime.webhook(body + " ", hook_headers(body, other), path) == (401, {"code": "bad_signature"})
+    assert realtime.webhook(body, {**hook_headers(body, other), "x-wordplus-site": "other"}, path) == (401, {"code": "missing_signature"})
+    assert realtime.webhook(body, hook_headers(body, other), path) == (204, None)
+
+    # Once out of its window the copy is stale, whatever was kept.
+    now[0] += 400
+    assert realtime.webhook(body, hook_headers(body), path) == (401, {"code": "stale_signature"})
+    assert len(got) == 3
+
+
+def test_a_webhook_keeps_its_deliveries_where_the_app_says_for_servers_that_share_them_and_answers_500_when_that_store_fails(monkeypatch, caplog):
+    timestamp = int(V["webhook"]["timestamp"])
+    kept = {}
+
+    class Shared:
+        """A store several servers share, as Redis's SET NX EX is."""
+
+        def add(self, key, seconds):
+            if key in kept:
+                return False
+            kept[key] = seconds
+            return True
+
+    for name in ("SITE", "SECRET", "LOCAL_KEY"):
+        monkeypatch.setenv("WORDPLUS_" + name, V[name.lower()])
+    one = app(now=lambda: timestamp, webhook_deliveries=Shared())
+    two = Realtime.from_environment(now=lambda: timestamp, webhook_deliveries=Shared())
+    send = lambda realtime: realtime.webhook(V["webhook"]["body"], hook_headers(V["webhook"]["body"]), V["webhook"]["path"])  # noqa: E731
+
+    assert send(one) == (204, None)
+    assert send(two) == (401, {"code": "replayed_signature"})
+    assert kept == {"wordplus-realtime:webhook:" + V["webhook"]["signature"]: 600}
+
+    class Failing:
+        def add(self, key, seconds):
+            raise ConnectionError("down")
+
+    assert send(app(now=lambda: timestamp, webhook_deliveries=Failing())) == (500, {"code": "store_failed"})
+    assert "the webhook could not keep its delivery" in caplog.text
+
+    # By default, files every worker of the server shares: two instances, as two workers, take a delivery once.
+    first, second = app(now=lambda: timestamp), app(now=lambda: timestamp)
+    assert send(first) == (204, None)
+    assert send(second) == (401, {"code": "replayed_signature"})
+    assert FileDeliveries().folder.startswith(tempfile.gettempdir())
+    assert len(os.listdir(FileDeliveries().folder)) == 1
+
+
+def test_the_file_store_keeps_a_key_once_and_takes_it_again_once_its_time_is_past(tmp_path, monkeypatch):
+    folder = tmp_path / "deliveries"
+    files = FileDeliveries(str(folder))
+    assert files.add("a", 600) is True
+    assert files.add("a", 600) is False
+    assert FileDeliveries(str(folder)).add("a", 600) is False
+    assert files.add("b", 600) is True
+
+    # Its file older than its seconds, by its mtime: gone, and taken again.
+    a = folder / hashlib.sha1(b"a").hexdigest()
+    past = time.time() - 600
+    os.utime(a, (past, past))
+    assert files.add("a", 600) is True
+    assert files.add("a", 600) is False
+
+    # Now and then an add deletes the files past their time.
+    os.utime(a, (past, past))
+    monkeypatch.setattr(random, "randrange", lambda n: 0)
+    assert files.add("c", 600) is True
+    assert sorted(f.name for f in folder.iterdir()) == sorted(hashlib.sha1(k).hexdigest() for k in (b"b", b"c"))
 
 
 def test_the_routes_answer_json_posts_only():

@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.0 - 2026-12-27
+
+Every name that worked in 1.1.0 still works.
+
+### Security
+
+- **The webhook takes a delivery once.** A signed delivery was taken again, whole, for as long as its time was within
+  the 5 minutes either side, so anyone who caught one could send its events to your handlers again. Each is now kept by
+  its signature for 10 minutes, and a copy is answered `401` (`replayed_signature`). WordPlus Cloud signs each try anew,
+  so a delivery tried again is taken. The deliveries are kept in files that every worker of a server shares
+  (`FileDeliveries`, the default), or where `webhook_deliveries` says: a `DeliveryStore` your servers share, such as
+  Redis or Django's cache, where several of them take the webhook. A store that fails answers `500` (`store_failed`),
+  and the delivery is sent again later.
+
+### New
+
+- **Occupancy.** A room's `occupancy` says when your server hears `room.occupied` and `room.vacated`: at once (`True`,
+  the default), never (`False`), or after the room stays empty a number of seconds, up to 60, neither said for a page
+  that comes back within them, as a reload or the next page of your app does. A realtime server without it reads the
+  token as before.
+- **A batch in as few requests as WordPlus Cloud takes.** `batch()` sends its events 100 parts a request, not one
+  request an event, each event still given its own ids, and an event WordPlus Cloud would refuse raises before any is
+  sent.
+- **`histories()`.** The history of many rooms in one request, 100 rooms a request, each as `room( name ).history()`
+  gives it, for a job that reads its rooms every minute. A realtime server from before it is asked room by room.
+- **`user( id ).refresh()`.** Tells WordPlus Cloud now what the next identity of a user would carry, their entry in your
+  directory and whether they hide, so their open pages follow at once rather than when their token is renewed, up to 6
+  hours later. Call it when a user renames, changes their picture, or turns "Hide my status" on or off. A realtime
+  server from before it answers `http_404`.
+- **Browser files.** The browser files are those of `@wordplus/realtime` 1.3.0: calls that hold on a weak or changing
+  connection, with the picture and the microphone back by themselves once it is clear.
+
 ## 1.1.0 - 2026-11-18
 
 Every name that worked in 1.0.2 still works.

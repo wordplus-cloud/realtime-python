@@ -60,7 +60,7 @@ realtime.batch([
 ])
 ```
 
-Up to 100 events a call.
+They go in as few requests as WordPlus Cloud takes, 100 parts a request, so an action that tells several rooms and users costs one request. Each event gets the ids of what was kept, by room, and an event WordPlus Cloud would refuse, such as a name a room cannot have, raises before any is sent.
 
 ## Asking about a room
 
@@ -70,18 +70,20 @@ realtime.in_room("shop").members()                     # of a presence room, the
 realtime.in_room("chat:34:42").history(limit=50)
 realtime.in_room("chat:34:42").forget(event_id)        # one kept event, forget() for all
 realtime.in_room("chat:34:42").kick(43)                # out now, and back only if your rule lets them in again
+realtime.histories({"chat:34:42": {"after": last_seen}, "chat:34:43": {"limit": 20}})   # many rooms in one request
 ```
 
-`kick()` also moves a sealed room key on, so what is sent after it is not theirs to read, when your server keeps the key generations ([encryption](encryption.md#when-someone-loses-access)).
+`kick()` also moves a sealed room key on, so what is sent after it is not theirs to read, when your server keeps the key generations ([encryption](encryption.md#when-someone-loses-access)). `histories()` gives each room what its `history()` gives, by room, 100 rooms a request, for a job that reads its rooms every minute.
 
 ## A user
 
 ```python
 realtime.user(42).disconnect()                                   # out of everything at once
 replies = realtime.user(42).ask("cart", {"why": "checkout"})     # [{"data", "at"}]: their pages reply with rt.answer( "cart", fn )
+realtime.user(42).refresh()                                      # their entry and hidden state, told now
 ```
 
-`disconnect()` takes the user out of every room, call and live stream on every connection, when you sign them out or block them. Their pages ask your routes again, so your rules decide whether they come back. `ask()` waits for the first reply, and gives `[]` when no page answers. The rooms in use, what your app uses, the log of your webhook, and group calls and live streams from your server: [sending in depth](https://docs.wordplus.cloud/apps/sending/#a-user), [calls](https://docs.wordplus.cloud/apps/calls/#from-your-server), [live streams](https://docs.wordplus.cloud/apps/streams/#from-your-server).
+`disconnect()` takes the user out of every room, call and live stream on every connection, when you sign them out or block them. Their pages ask your routes again, so your rules decide whether they come back. `ask()` waits for the first reply, and gives `[]` when no page answers. `refresh()` tells WordPlus Cloud now what the next identity of the user would carry: their entry in your directory (`profile`) and whether they hide (`hidden`). Without it, an open page keeps the identity it loaded with until its token is renewed, up to 6 hours. Call it when a user renames, changes their picture, or turns "Hide my status" on or off: a user who hides is offline at once on every page. It is one request, sent to no page. The rooms in use, what your app uses, the log of your webhook, and group calls and live streams from your server: [sending in depth](https://docs.wordplus.cloud/apps/sending/#a-user), [calls](https://docs.wordplus.cloud/apps/calls/#from-your-server), [live streams](https://docs.wordplus.cloud/apps/streams/#from-your-server).
 
 ## Webhooks
 
@@ -108,8 +110,9 @@ realtime.on("message", keep_message)
 realtime.on("user.offline", lambda e: mark_away(e["user"]))
 ```
 
-- **What comes:** the page events a rule names in `webhook`, by their name. `room.occupied` and `room.vacated`. `member.joined` and `member.left`. `user.online` and `user.offline`. `stream.live` and `stream.ended`, a live stream going live and ending, with its name in `stream`. `call.ended`, `group.joined`, `group.left`, `stream.joined` and `stream.left`, what people used, with how long once it is over, to charge them by ([charging for calls and streams](https://docs.wordplus.cloud/use-cases/charging/)). `"*"` gets them all.
+- **What comes:** the page events a rule names in `webhook`, by their name. `room.occupied` and `room.vacated`, at once, or never with a room rule's `occupancy=False`, or with `occupancy=10` the vacated after the room stays empty 10 seconds (at most 60), neither said for a page that reloads. `member.joined` and `member.left`. `user.online` and `user.offline`. `stream.live` and `stream.ended`, a live stream going live and ending, with its name in `stream`. `call.ended`, `group.joined`, `group.left`, `stream.joined` and `stream.left`, what people used, with how long once it is over, to charge them by ([charging for calls and streams](https://docs.wordplus.cloud/use-cases/charging/)). `"*"` gets them all.
 - **Checked and opened:** each request is signed, and checked before your handler sees it. Sealed data comes opened.
+- **Taken once:** a copy of a delivery taken already is refused (`401`, `replayed_signature`), so whoever caught one cannot send its events to your handlers again. WordPlus Cloud signs each try anew, so a delivery tried again is taken. With several servers, keep the deliveries where they all see them ([several servers](deploying.md#several-servers)).
 - **At least once:** each event has its id, so a repeat can be dropped. A request that fails is tried again for 24 hours.
 
 ## Use cases
