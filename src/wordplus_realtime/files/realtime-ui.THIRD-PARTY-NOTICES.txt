@@ -1,4 +1,4 @@
-Third-party software in realtime-ui.min.js, realtime-ui-streams.min.js and realtime-ui-recording.min.js, @wordplus/realtime-ui 1.2.0
+Third-party software in realtime-ui.min.js, realtime-ui-streams.min.js and realtime-ui-recording.min.js, @wordplus/realtime-ui 1.3.0
 
 - react 19.2.3 (MIT)
 - react-dom 19.2.3 (MIT)

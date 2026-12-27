@@ -91,7 +91,7 @@ def stream_token(request, slug):
     return JsonResponse({"token": token})
 ```
 
-- **What `stream_token()` takes** beside the user and the name, as keywords: `role` (`viewer` by default, or `host`), `info` (what everyone sees of them, their name from your user model by default), `chat` (`write` or `read`), `mod` (keeps the chat without hosting), `src` (what the host sends: `camera`, `microphone`, `screen`), `quality` (the best picture the host sends: `720p` or `1080p`) and `settings`.
+- **What `stream_token()` takes** beside the user and the name, as keywords: `role` (`viewer` by default, or `host`), `info` (what everyone sees of them, their name from your user model by default), `chat` (`write` or `read`), `mod` (keeps the chat without hosting), `src` (what the host sends: `camera`, `microphone`, `screen`), `quality` (the largest picture the host may choose: `720p`, `1080p` or `1440p`, up to Ultra HD without it) and `settings`.
 - **A visitor who is not signed in** is None, and may only be a viewer: `stream_token()` raises if asked for more. With `chat="read"`, the player offers them Log in to chat, to the page its `login-url` names.
 - **The settings of the stream** are the same in every token for it: `stage` (guests on stage, on unless `False`), `reactions`, `people` (who sees who is watching: `mods`, the default, or `all`) and `chat`: `offline` (the chat `open` or `closed` while the stream is not live), `links` (from everyone, or only from those who keep the chat) and `fresh` (the chat emptied each time it goes live) ([live streams in depth](https://docs.wordplus.cloud/apps/streams/#who-is-who)).
 - **A token lasts ten minutes,** so the player asks your view again as each runs out, and your view may then say no. To refuse, answer 401 or 403: the player shows no access in place of the stream.
@@ -375,7 +375,7 @@ A rule letting a viewer in only with a balance, as your view would, and your ser
 | `no_encoder` | Going live from OBS before its picture came |
 | `read_only`, `slow`, `timeout`, `too_long`, `links`, `not_live` | A message refused: the chat is read-only for them, it came sooner than slow mode allows, they are timed out, it is over 500 characters, a link from someone who does not keep the chat, or the chat is closed while the stream is not live |
 
-**When the credits run out.** Viewers above what your plan includes take credits from your account, a credit a minute each ([limits](https://docs.wordplus.cloud/apps/limits/)). Once the credits of the month, those you bought and what the account may borrow are used, a new viewer above that number is not let in. Everyone watching goes on, the host and the guests come in, and someone signed in who was watching comes back after a reload. Buy credits in your WordPlus Cloud account, or the next month refills them, and new viewers come in again.
+**When the credits run out.** Viewers above what your plan includes take credits from your account, a credit a minute each in Full HD and more in a larger picture ([what a viewer counts](https://docs.wordplus.cloud/apps/limits/#what-a-viewer-counts)). Once the credits of the month, those you bought and what the account may borrow are used, a new viewer above that number is not let in. Everyone watching goes on, the host and the guests come in, and someone signed in who was watching comes back after a reload. Buy credits in your WordPlus Cloud account, or the next month refills them, and new viewers come in again.
 
 ## What WordPlus Cloud sees
 

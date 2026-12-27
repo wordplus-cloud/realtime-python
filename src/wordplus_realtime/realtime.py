@@ -54,7 +54,7 @@ def files_manifest() -> Dict[str, Any]:
             _manifest = json.load(f)
     return _manifest
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 # Held for now: RECORDING_AVAILABLE is False until WordPlus Cloud serves the recordings routes for apps. While it is False a
 # group call's answer never says `record: True`, so no call screen offers Start Recording. Set it to True to turn it back on.
@@ -1137,7 +1137,7 @@ class Realtime:
         """Live streams the app owns, by pattern (``show:{id}``): ``rule(user, params, name)`` says who is what in each.
         It answers False, a role (``host``, ``guest``, ``viewer``) or the role with more: ``{"role": …, "info": {"name": …,
         "avatar": https}, "chat": "write" | "read", "mod": bool, "src": [camera, microphone, screen], "quality": "720p" |
-        "1080p"}``. ``user`` is None for a visitor who isn't signed in, who may only be a viewer. The stream's own
+        "1080p" | "1440p"}``, ``quality`` being the largest picture a host may choose, up to Ultra HD without it. ``user`` is None for a visitor who isn't signed in, who may only be a viewer. The stream's own
         settings: ``stage``, ``reactions``, ``people`` (``mods`` or ``all``) and ``chat`` (``offline`` open or closed,
         ``links``, ``fresh``), each a value or a function of the name's parts. A page asks with ``calls.stream(name)``."""
         if has_pair(pattern):
@@ -1690,8 +1690,8 @@ class Realtime:
         runs out, and your route may then say no.
 
         ``role``, ``viewer`` by default; ``info``, a name and an https picture, your ``profile`` by default; ``chat``, ``write``
-        or ``read``; ``mod``, moderates the chat; ``src``, what a host or guest may send; ``quality``, a cap on the picture they
-        send; ``settings``, the stream's own (``stage``, ``reactions``, ``people``, ``chat``), the same in every token for it."""
+        or ``read``; ``mod``, moderates the chat; ``src``, what a host or guest may send; ``quality``, the largest picture a host
+        may choose, ``720p``, ``1080p`` or ``1440p``, up to Ultra HD without it; ``settings``, the stream's own (``stage``, ``reactions``, ``people``, ``chat``), the same in every token for it."""
         if not isinstance(name, str) or not _STREAM_NAME.match(name):
             raise ValueError("wordplus-realtime: %r is not a name a stream can have" % (name,))
         answer: Dict[str, Any] = {"role": role, "info": info, "chat": chat, "mod": mod, "src": src, "quality": quality}

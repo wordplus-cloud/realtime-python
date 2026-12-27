@@ -1,12 +1,12 @@
 {
-  "version": "734bf23ac35d",
+  "version": "6986813e4f38",
   "files": {
-    "realtime.js": "1eb8c42d87dc307f89038f6071f674e740702998eb817bdd7cdbc43a5d6c69ca",
+    "realtime.js": "fd9413242d511e8f32a29d9eb53703bbf84d9c3b01429f35a276210ecdfb990c",
     "realtime-worker.js": "8365afbc0009f4337c6ff4827abc8cc0025515210d828dc7c8bc10eec9cecb68",
     "realtime-rooms.min.js": "6d80cffcac117cb22f3e9cbe5754c1893a2da7d146d66cc568fb0b51b037d935",
     "realtime-rooms-e2ee.worker.js": "1c3e46dff84185fc1c1c51d451c961ee6860d5f96e68f049861d122a8c192275",
-    "realtime-ui.min.js": "692f2a9a5a5e77b1c05ea996e6b6ee13fff1e4c35adc142c82668b6ff0f5fd1b",
-    "realtime-ui-streams.min.js": "cde255f27fdd2be52e7d6dde13da2702c2bf3dde75754b3e51b3f7e105148e55",
+    "realtime-ui.min.js": "fbdadd469e2af2afd3e4a060f3577aeaa1ceae2a8c5befd0e18795479923126d",
+    "realtime-ui-streams.min.js": "75421c37e3e0192f05eff7f457dc59d9c83a8f49f095159c2ac22dc5b1b67b1b",
     "realtime-ui-recording.min.js": "2ca48574dae53daff7990f411f64311910fd07f1605c93bce42f3c70ac7edf8d",
     "hls.light.min.js": "0251332c00a216a35d7d6919044d60da82b78beb3bd50ac6c662ae74a2f5474b"
   }
